@@ -135,8 +135,80 @@ static void split(void)
     }
 }
 
+static void antialias(void)
+{
+    static unsigned char t[800 * 800];
+    int ia, ib, e, pr, u, a, d, x, y, o;
+    for (ia = 0; ia < NW; ia++) for (ib = 0; ib < NW; ib++) {
+        int wa = W[ia], wb = W[ib], P = wa + wb, T = st_tile(wa, wb);
+        for (e = 1; e <= 10; e++) for (pr = 0; pr < 2; pr++) {
+            double sum = 0;
+            for (u = -P; u < 2 * P; u++) {
+                int g = st_gray(u, wa, wb, e, pr);
+                EQ(g >= 0 && g <= 255, 1);
+                EQ(g, st_gray(u + P, wa, wb, e, pr));            /* periodic */
+                if (pr && ((u % P) + P) % P < wa) EQ(g, 255);    /* white priority: white stays 255 */
+                if (u >= 0 && u < P) sum += g / 255.0;
+            }
+            /* the symmetric ramp keeps the white amount (up to rounding) */
+            if (!pr && e <= 10) { double err = sum - wa; if (err < 0) err = -err; EQ(err <= P * 0.5 / 255 + 1e-9, 1); }
+            if (pr) EQ(sum >= wa - 1e-9, 1);                      /* never less white than the hard stripes */
+        }
+        /* far from a boundary the levels are pure */
+        if (wa >= 4 && wb >= 4) {
+            EQ(st_gray(wa / 2, wa, wb, 10, 0), 255);
+            EQ(st_gray(wa + wb / 2, wa, wb, 10, 0), 0);
+            EQ(st_gray(wa + wb / 2, wa, wb, 10, 1), 0);
+        }
+        /* a tile of levels still wraps and moves exactly as the hard one does */
+        for (a = 0; a < 4; a++) {
+            for (y = 0; y < T; y++) for (x = 0; x < T; x++) t[y * T + x] = (unsigned char)st_level(a, x, y, wa, wb, 1, 10, 1);
+            for (d = -1; d <= 1; d += 2) for (o = 0; o < 6; o++) {
+                long long off = o * 13 - 20;
+                for (y = 0; y < T; y += 7) for (x = 0; x < T; x += 5) {
+                    long long up = st_ref_phase(a, d, x, y, off);
+                    EQ(brush_pixel(t, T, a, d, off, x, y), st_gray((int)(up % (4 * P)), wa, wb, 10, 1));
+                }
+            }
+        }
+    }
+    /* the hard case is unchanged */
+    EQ(st_level(0, 3, 0, 5, 5, 0, 10, 0), 255);
+    EQ(st_level(0, 7, 0, 5, 5, 0, 10, 0), 0);
+    /* a boundary pixel is between: white 5 / black 5, edge 1.0, symmetric and white priority */
+    EQ(st_gray(4, 5, 5, 10, 1), 255);
+    EQ(st_gray(5, 5, 5, 10, 1), 128);          /* first black pixel: half a ramp */
+    EQ(st_gray(9, 5, 5, 10, 1), 128);
+    EQ(st_gray(6, 5, 5, 10, 1), 0);
+    EQ(st_gray(4, 5, 5, 10, 0) < 255 && st_gray(4, 5, 5, 10, 0) > 128, 1);
+    EQ(st_gray(5, 5, 5, 10, 0) > 0 && st_gray(5, 5, 5, 10, 0) < 128, 1);
+}
+
+static void fade(void)
+{
+    int b, d, prev;
+    EQ(st_mix(1, 1), 188);                       /* #BCBCBC, as on Android */
+    EQ(st_mix(9, 1) > st_mix(1, 1), 1);
+    EQ(st_mix(1, 9) < st_mix(1, 1), 1);
+    EQ(st_mix(200, 1) <= 255 && st_mix(1, 200) >= 0, 1);
+    for (b = 1; b <= 256; b++) {
+        prev = 256;
+        EQ(st_fade_alpha(0, b) >= 128, 1);       /* nearly opaque at the edge */
+        for (d = 0; d < b; d++) {
+            int a = st_fade_alpha(d, b);
+            EQ(a >= 0 && a <= 255 && a <= prev, 1);   /* never rises inward */
+            prev = a;
+        }
+        EQ(st_fade_alpha(b, b), 0);
+        EQ(st_fade_alpha(b - 1, b) <= 128, 1);
+        EQ(st_fade_alpha(-1, b), 0);
+    }
+}
+
 int main(void)
 {
+    antialias();
+    fade();
     tiles();
     rule();
     split();

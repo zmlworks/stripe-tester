@@ -3,5 +3,5 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build
-cc -Wall -Wextra -O2 -o build/test_logic tests/test_logic.c src/logic.c
+cc -Wall -Wextra -O2 -o build/test_logic tests/test_logic.c src/logic.c -lm
 build/test_logic

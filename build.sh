@@ -9,6 +9,6 @@ CC=x86_64-w64-mingw32-gcc
 CFLAGS="-Os -Wall -Wextra -Werror -Wno-missing-field-initializers -municode -mwindows -s -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables"
 x86_64-w64-mingw32-windres -O coff -I src -i src/app.rc -o build/app.res.o
 $CC $CFLAGS -Wl,--gc-sections -static-libgcc -o build/StripeTester.exe src/main.c src/logic.c build/app.res.o \
-    -luser32 -lgdi32 -lcomctl32 -lcomdlg32 -ldwmapi
+    -luser32 -lgdi32 -lcomctl32 -lcomdlg32 -ldwmapi -lmsimg32
 rm -f build/app.res.o
 ls -l build/StripeTester.exe

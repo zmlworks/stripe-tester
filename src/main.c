@@ -18,11 +18,13 @@
 
 #define W_MAX      200
 #define SPEED_MAX  5000
+#define FADE_MAX   256
 #define TIMER_ID   1
 
 enum {
     ID_BW = 100, ID_TWO, ID_COLA, ID_COLB, ID_WA, ID_WB, ID_SPEED, ID_ANGLE, ID_DIR,
     ID_SPLIT, ID_COUNT, ID_AUTO, ID_RESHUFFLE, ID_PAUSE, ID_FULL,
+    ID_AA, ID_AAEDGE, ID_AAVAL, ID_AAWHITE, ID_FADE, ID_FADEW,
     ID_SPIN = 200
 };
 
@@ -32,16 +34,22 @@ typedef struct {
     int wa, wb, speed;
     int angle, dirmode;       /* dirmode 0 first, 1 opposite, 2 random */
     int split, count, autosec;
+    int aa, aaedge, aawhite;  /* white/black only: anti-alias, ramp width in 0.1 px, keep white 255 */
+    int fade, fadew;          /* white/black only: edge fade on/off and width in px */
     int full, wx, wy, ww, wh; /* window placement when not full screen */
 } Cfg;
 
-static Cfg gc = { 0, RGB(255, 160, 0), RGB(0, 40, 140), 5, 5, 10, 0, 0, 0, 6, 0, 0,
-                  CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720 };
+static Cfg gc = { 0, RGB(255, 160, 0), RGB(0, 40, 140), 5, 5, 10, 0, 0, 0, 6, 0,
+                  0, 10, 0, 0, 64, 0, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720 };
 
 static HINSTANCE gInst;
 static HWND      gMain, gSet;
 static HFONT     gFont;
 static HBRUSH    gBrush[4];
+static HBITMAP   gFadeBmp[4];                  /* top, bottom, left, right bands */
+static RECT      gFadeRc[4];
+static int       gFadeW, gFadeH, gFadeBlur, gFadeMix = -1;
+static HDC       gMem;
 static int       gTile, gDpi = 96, gSync, gPaused, gFull;
 static int       gDir = 1;                     /* resolved direction of the single pattern */
 static unsigned  gSeed;
@@ -103,6 +111,11 @@ static void load(void)
     gc.split = geti(L"Split", 0, 0, 1);
     gc.count = geti(L"Count", 6, 2, MAX_REGIONS);
     gc.autosec = geti(L"AutoSeconds", 0, 0, 600);
+    gc.aa = geti(L"AntiAlias", 0, 0, 1);
+    gc.aaedge = geti(L"EdgeTenths", 10, 1, 10);
+    gc.aawhite = geti(L"WhitePriority", 0, 0, 1);
+    gc.fade = geti(L"EdgeFade", 0, 0, 1);
+    gc.fadew = geti(L"EdgeFadeWidth", 64, 0, FADE_MAX);
     gc.full = geti(L"FullScreen", 0, 0, 1);
     gc.ww = geti(L"WindowW", 1280, 200, 20000);
     gc.wh = geti(L"WindowH", 720, 150, 20000);
@@ -120,6 +133,8 @@ static void save(void)
     puti(L"WidthA", gc.wa); puti(L"WidthB", gc.wb); puti(L"Speed", gc.speed);
     puti(L"Angle", gc.angle); puti(L"Direction", gc.dirmode);
     puti(L"Split", gc.split); puti(L"Count", gc.count); puti(L"AutoSeconds", gc.autosec);
+    puti(L"AntiAlias", gc.aa); puti(L"EdgeTenths", gc.aaedge); puti(L"WhitePriority", gc.aawhite);
+    puti(L"EdgeFade", gc.fade); puti(L"EdgeFadeWidth", gc.fadew);
     puti(L"FullScreen", gFull);
     puti(L"WindowX", gWin.left); puti(L"WindowY", gWin.top);
     puti(L"WindowW", gWin.right - gWin.left); puti(L"WindowH", gWin.bottom - gWin.top);
@@ -149,7 +164,13 @@ static void rebuild(void)
         if (!bmp) continue;
         for (y = 0; y < gTile; y++)
             for (x = 0; x < gTile; x++) {
-                COLORREF c = st_is_a(i, x, y, gc.wa, gc.wb) ? ca : cb;
+                COLORREF c = ca;
+                if (!gc.mode) {
+                    int g = st_level(i, x, y, gc.wa, gc.wb, gc.aa, gc.aaedge, gc.aawhite);
+                    c = RGB(g, g, g);
+                } else if (!st_is_a(i, x, y, gc.wa, gc.wb)) {
+                    c = cb;
+                }
                 bits[y * gTile + x] = (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c);
             }
         if (gBrush[i]) DeleteObject(gBrush[i]);
@@ -158,10 +179,83 @@ static void rebuild(void)
     }
 }
 
+static void fade_free(void)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (gFadeBmp[i]) DeleteObject(gFadeBmp[i]);
+        gFadeBmp[i] = NULL;
+    }
+    gFadeBlur = 0;
+}
+
+/* four premultiplied ARGB bands; the top and bottom ones include the corners */
+static HBITMAP fade_band(int w, int h, int top, int left, int right, int bottom, int blur, int grey)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB } };
+    DWORD *bits;
+    HBITMAP bmp;
+    int x, y;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!bmp) return NULL;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            int d = 1 << 20, a, g;
+            if (top) d = y < d ? y : d;
+            if (bottom) d = h - 1 - y < d ? h - 1 - y : d;
+            if (left) d = x < d ? x : d;
+            if (right) d = w - 1 - x < d ? w - 1 - x : d;
+            a = st_fade_alpha(d, blur);
+            g = (grey * a + 127) / 255;
+            bits[y * w + x] = ((DWORD)a << 24) | (g << 16) | (g << 8) | g;
+        }
+    return bmp;
+}
+
+static void fade_update(void)
+{
+    RECT rc;
+    int w, h, blur, mix, on = !gc.mode && gc.fade && gc.fadew > 0;
+
+    GetClientRect(gMain, &rc);
+    w = rc.right;
+    h = rc.bottom;
+    blur = on ? clampi(gc.fadew, 1, (w < h ? w : h) / 2) : 0;
+    mix = st_mix(gc.wa, gc.wb);
+    if (blur == gFadeBlur && (!blur || (w == gFadeW && h == gFadeH && mix == gFadeMix))) return;
+    fade_free();
+    if (blur < 1) return;
+    gFadeW = w; gFadeH = h; gFadeBlur = blur; gFadeMix = mix;
+    SetRect(&gFadeRc[0], 0, 0, w, blur);
+    SetRect(&gFadeRc[1], 0, h - blur, w, h);
+    SetRect(&gFadeRc[2], 0, blur, blur, h - blur);
+    SetRect(&gFadeRc[3], w - blur, blur, w, h - blur);
+    gFadeBmp[0] = fade_band(w, blur, 1, 1, 1, 0, blur, mix);
+    gFadeBmp[1] = fade_band(w, blur, 0, 1, 1, 1, blur, mix);
+    gFadeBmp[2] = fade_band(blur, h - 2 * blur, 0, 1, 0, 0, blur, mix);
+    gFadeBmp[3] = fade_band(blur, h - 2 * blur, 0, 0, 1, 0, blur, mix);
+}
+
+static void fade_draw(HDC dc)
+{
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    int i;
+    for (i = 0; i < 4; i++) {
+        const RECT *r = &gFadeRc[i];
+        if (!gFadeBmp[i] || r->bottom <= r->top) continue;
+        SelectObject(gMem, gFadeBmp[i]);
+        AlphaBlend(dc, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                   gMem, 0, 0, r->right - r->left, r->bottom - r->top, bf);
+    }
+}
+
 static void relayout(void)
 {
     RECT rc;
     GetClientRect(gMain, &rc);
+    fade_update();
     if (gc.split) {
         gNreg = st_split(gReg, gc.count, rc.right, rc.bottom, gSeed);
     } else {
@@ -181,6 +275,7 @@ static void draw(HDC dc)
         SetBrushOrgEx(dc, ox, oy, NULL);
         PatBlt(dc, r->x, r->y, r->w, r->h, PATCOPY);
     }
+    if (gFadeBlur) fade_draw(dc);
 }
 
 static void redraw(void) { InvalidateRect(gMain, NULL, FALSE); }
@@ -250,6 +345,22 @@ static void sync_ui(void)
     fill_dir();
     EnableWindow(GetDlgItem(gSet, ID_ANGLE), !gc.split);
     EnableWindow(GetDlgItem(gSet, ID_DIR), !gc.split);
+    CheckDlgButton(gSet, ID_AA, gc.aa ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(gSet, ID_AAWHITE, gc.aawhite ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(gSet, ID_FADE, gc.fade ? BST_CHECKED : BST_UNCHECKED);
+    SendDlgItemMessageW(gSet, ID_AAEDGE, TBM_SETPOS, TRUE, gc.aaedge);
+    {
+        wchar_t b[16];
+        wsprintfW(b, L"%d.%d px", gc.aaedge / 10, gc.aaedge % 10);
+        SetDlgItemTextW(gSet, ID_AAVAL, b);
+    }
+    SetDlgItemInt(gSet, ID_FADEW, gc.fadew, FALSE);
+    EnableWindow(GetDlgItem(gSet, ID_AA), !gc.mode);
+    EnableWindow(GetDlgItem(gSet, ID_AAEDGE), !gc.mode && gc.aa);
+    EnableWindow(GetDlgItem(gSet, ID_AAVAL), !gc.mode && gc.aa);
+    EnableWindow(GetDlgItem(gSet, ID_AAWHITE), !gc.mode && gc.aa);
+    EnableWindow(GetDlgItem(gSet, ID_FADE), !gc.mode);
+    EnableWindow(GetDlgItem(gSet, ID_FADEW), !gc.mode && gc.fade);
     EnableWindow(GetDlgItem(gSet, ID_COUNT), gc.split);
     EnableWindow(GetDlgItem(gSet, ID_AUTO), gc.split);
     EnableWindow(GetDlgItem(gSet, ID_RESHUFFLE), gc.split || gc.dirmode == 2);
@@ -262,6 +373,7 @@ static void sync_ui(void)
 static void set_pattern(void)
 {
     rebuild();
+    fade_update();
     redraw();
     sync_ui();
 }
@@ -308,8 +420,9 @@ static void draw_swatch(const DRAWITEMSTRUCT *d)
 static void set_num(int id, int v)
 {
     switch (id) {
-    case ID_WA:    gc.wa = v; rebuild(); redraw(); break;
-    case ID_WB:    gc.wb = v; rebuild(); redraw(); break;
+    case ID_WA:    gc.wa = v; rebuild(); fade_update(); redraw(); break;
+    case ID_WB:    gc.wb = v; rebuild(); fade_update(); redraw(); break;
+    case ID_FADEW: gc.fadew = v; fade_update(); redraw(); break;
     case ID_SPEED: gc.speed = v; break;
     case ID_COUNT: gc.count = v; relayout(); redraw(); break;
     case ID_AUTO:  gc.autosec = v; break;
@@ -318,8 +431,8 @@ static void set_num(int id, int v)
 
 static void numeric(int id, int code)
 {
-    static const int lo[] = { 1, 1, 1, 2, 0 }, hi[] = { W_MAX, W_MAX, SPEED_MAX, MAX_REGIONS, 600 };
-    int k = id == ID_WA ? 0 : id == ID_WB ? 1 : id == ID_SPEED ? 2 : id == ID_COUNT ? 3 : 4, v;
+    static const int lo[] = { 1, 1, 1, 2, 0, 0 }, hi[] = { W_MAX, W_MAX, SPEED_MAX, MAX_REGIONS, 600, FADE_MAX };
+    int k = id == ID_WA ? 0 : id == ID_WB ? 1 : id == ID_SPEED ? 2 : id == ID_COUNT ? 3 : id == ID_AUTO ? 4 : 5, v;
     BOOL ok;
     if (gSync) return;
     v = (int)GetDlgItemInt(gSet, id, &ok, FALSE);
@@ -336,12 +449,15 @@ static void set_paused(int p)
     sync_ui();
 }
 
+static void make_settings(void);
+
 static void set_full(int on)
 {
     HMONITOR mon;
     MONITORINFO mi = { sizeof mi };
     if (on == gFull) return;
     if (on) {
+        if (gSet) ShowWindow(gSet, SW_HIDE);
         GetWindowRect(gMain, &gWin);
         mon = MonitorFromWindow(gMain, MONITOR_DEFAULTTONEAREST);
         GetMonitorInfoW(mon, &mi);
@@ -356,6 +472,11 @@ static void set_full(int on)
     }
     gFull = on;
     sync_ui();
+    if (!on) {                       /* back from full screen: the settings come back too */
+        if (!gSet) make_settings();
+        ShowWindow(gSet, SW_SHOWNOACTIVATE);      /* the keys keep working in the stripe window */
+        SetForegroundWindow(gMain);
+    }
 }
 
 static LRESULT CALLBACK set_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
@@ -369,7 +490,7 @@ static LRESULT CALLBACK set_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             set_pattern();
             break;
         case ID_COLA: case ID_COLB: pick_color(id); break;
-        case ID_WA: case ID_WB: case ID_SPEED: case ID_COUNT: case ID_AUTO: numeric(id, code); break;
+        case ID_WA: case ID_WB: case ID_SPEED: case ID_COUNT: case ID_AUTO: case ID_FADEW: numeric(id, code); break;
         case ID_ANGLE:
             if (code == CBN_SELCHANGE) {
                 gc.angle = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
@@ -387,11 +508,24 @@ static LRESULT CALLBACK set_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             gSeed = newseed();
             relayout(); redraw(); sync_ui();
             break;
+        case ID_AA: case ID_AAWHITE:
+            gc.aa = IsDlgButtonChecked(w, ID_AA) == BST_CHECKED;
+            gc.aawhite = IsDlgButtonChecked(w, ID_AAWHITE) == BST_CHECKED;
+            set_pattern();
+            break;
+        case ID_FADE:
+            gc.fade = IsDlgButtonChecked(w, ID_FADE) == BST_CHECKED;
+            fade_update(); redraw(); sync_ui();
+            break;
         case ID_RESHUFFLE: reshuffle(); break;
         case ID_PAUSE: set_paused(IsDlgButtonChecked(w, ID_PAUSE) == BST_CHECKED); break;
         case ID_FULL:  set_full(IsDlgButtonChecked(w, ID_FULL) == BST_CHECKED); break;
         case IDCANCEL: ShowWindow(w, SW_HIDE); break;
         }
+        return 0;
+    case WM_HSCROLL:
+        gc.aaedge = (int)SendDlgItemMessageW(w, ID_AAEDGE, TBM_GETPOS, 0, 0);
+        set_pattern();
         return 0;
     case WM_DRAWITEM:
         draw_swatch((const DRAWITEMSTRUCT *)lp);
@@ -415,7 +549,7 @@ static void make_settings(void)
     gFont = CreateFontW(-MulDiv(9, gDpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                         CLEARTYPE_QUALITY, 0, L"Yu Gothic UI");
     rc.right = S(352);
-    rc.bottom = S(372);
+    rc.bottom = S(488);
     AdjustWindowRectExForDpi(&rc, st, FALSE, ex_style, gDpi);
     gSet = CreateWindowExW(ex_style, SET_CLASS, L"縞試験機 設定", st, 0, 0,
                            rc.right - rc.left, rc.bottom - rc.top, gMain, NULL, gInst, NULL);
@@ -432,16 +566,25 @@ static void make_settings(void)
     for (i = 0; i < 4; i++) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)kAngle[i]);
     ctl(L"STATIC", L"向き", SS_CENTERIMAGE, 0, 12, 152, 80, 24, -1);
     ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0, 100, 152, 240, 200, ID_DIR);
-    ctl(L"BUTTON", L"領域を分割する", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 12, 196, 150, 24, ID_SPLIT);
-    number(L"分割数", 196, ID_COUNT, 2, MAX_REGIONS, gc.count, 190, 278);
-    number(L"自動再配置 (秒)", 230, ID_AUTO, 0, 600, gc.autosec, 12, 130);
-    ctl(L"STATIC", L"0 で自動なし", SS_CENTERIMAGE, 0, 204, 230, 140, 24, -1);
-    ctl(L"BUTTON", L"再配置 (R)", BS_PUSHBUTTON | WS_TABSTOP, 0, 12, 270, 100, 28, ID_RESHUFFLE);
-    ctl(L"BUTTON", L"一時停止 (Space)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 124, 270, 124, 28, ID_PAUSE);
-    ctl(L"BUTTON", L"全画面 (F11)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 254, 270, 90, 28, ID_FULL);
+    ctl(L"BUTTON", L"アンチエイリアス", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 12, 194, 140, 24, ID_AA);
+    ctl(L"STATIC", L"境目の幅", SS_CENTERIMAGE, 0, 156, 194, 54, 24, -1);
+    c = ctl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 212, 194, 88, 24, ID_AAEDGE);
+    SendMessageW(c, TBM_SETRANGE, TRUE, MAKELPARAM(1, 10));
+    ctl(L"STATIC", L"", SS_CENTERIMAGE, 0, 302, 194, 44, 24, ID_AAVAL);
+    ctl(L"BUTTON", L"白を優先", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 220, 120, 24, ID_AAWHITE);
+    ctl(L"BUTTON", L"端をぼかす", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 12, 252, 140, 24, ID_FADE);
+    number(L"幅 (px)", 252, ID_FADEW, 0, FADE_MAX, gc.fadew, 190, 278);
+    ctl(L"BUTTON", L"領域を分割する", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 12, 298, 150, 24, ID_SPLIT);
+    number(L"分割数", 298, ID_COUNT, 2, MAX_REGIONS, gc.count, 190, 278);
+    number(L"自動再配置 (秒)", 332, ID_AUTO, 0, 600, gc.autosec, 12, 130);
+    ctl(L"STATIC", L"0 で自動なし", SS_CENTERIMAGE, 0, 204, 332, 140, 24, -1);
+    ctl(L"BUTTON", L"再配置 (R)", BS_PUSHBUTTON | WS_TABSTOP, 0, 12, 372, 100, 28, ID_RESHUFFLE);
+    ctl(L"BUTTON", L"一時停止 (Space)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 124, 372, 124, 28, ID_PAUSE);
+    ctl(L"BUTTON", L"全画面 (F11)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 254, 372, 90, 28, ID_FULL);
     ctl(L"STATIC", L"↑↓ 速さ　1〜4 角度　R 再配置　S または右クリック 設定\n"
         L"F11 またはダブルクリック 全画面　Esc 全画面を解除\n"
-        L"幅と速さは px 単位（斜めは横方向の長さ）", 0, 0, 12, 310, 330, 54, -1);
+        L"全画面では設定を出さず、解除すると出ます\n"
+        L"幅と速さは px 単位（斜めは横方向の長さ）", 0, 0, 12, 412, 330, 72, -1);
     {
         RECT m;
         GetWindowRect(gMain, &m);
@@ -454,8 +597,14 @@ static void toggle_settings(void)
 {
     if (!gSet) make_settings();
     if (IsWindowVisible(gSet)) { ShowWindow(gSet, SW_HIDE); return; }
-    ShowWindow(gSet, SW_SHOW);
-    SetForegroundWindow(gSet);
+    ShowWindow(gSet, SW_SHOWNOACTIVATE);
+}
+
+/* S and right-click: settings in a window, the way out of full screen in full screen */
+static void settings_or_leave_full(void)
+{
+    if (gFull) set_full(0);
+    else toggle_settings();
 }
 
 /* ---- main window ---- */
@@ -501,7 +650,7 @@ static void key(WPARAM k)
     case VK_UP:     change_speed(1); break;
     case VK_DOWN:   change_speed(0); break;
     case 'R':       reshuffle(); break;
-    case 'S':       toggle_settings(); break;
+    case 'S':       settings_or_leave_full(); break;
     case '1': case '2': case '3': case '4':
         gc.angle = (int)k - '1';
         relayout(); redraw(); sync_ui();
@@ -540,7 +689,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         set_full(!gFull);
         return 0;
     case WM_RBUTTONUP:
-        toggle_settings();
+        settings_or_leave_full();
         return 0;
     case WM_ENTERSIZEMOVE:
         SetTimer(w, TIMER_ID, 16, NULL);
@@ -563,7 +712,7 @@ static LRESULT CALLBACK main_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
     WNDCLASSEXW wc = { sizeof wc };
-    INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS };
+    INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS | ICC_BAR_CLASSES };
     LARGE_INTEGER f;
     MSG msg;
     (void)prev; (void)cmd; (void)show;
@@ -572,6 +721,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     InitCommonControlsEx(&icc);
     QueryPerformanceFrequency(&f);
     gFreq = f.QuadPart;
+    gMem = CreateCompatibleDC(NULL);
     load();
     gSeed = newseed();
     pick_dir();
@@ -596,6 +746,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
                             NULL, NULL, inst, NULL);
     if (!gMain) return 1;
     rebuild();
+    fade_update();
     GetWindowRect(gMain, &gWin);
     ShowWindow(gMain, SW_SHOW);
     if (gc.full) set_full(1);
