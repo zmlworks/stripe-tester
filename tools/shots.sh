@@ -12,10 +12,13 @@ export WINEPREFIX=${WINEPREFIX:-$HOME/.wine-st} WINEDEBUG=-all
 name=$1 size=$2 opts=$3 secs=${4:-3}
 mkdir -p shots build/run
 cp build/StripeTester.exe build/run/
-{ echo "[Stripe]"; for kv in $opts; do echo "$kv"; done; } > build/run/StripeTester.ini
+arg=
+{ echo "[Stripe]"; for kv in $opts; do case $kv in FullScreen=1) arg=/full;; Windowed=1) arg=/window;; *) echo "$kv";; esac; done; } > build/run/StripeTester.ini
 cd build/run
 timeout 90 xvfb-run -a -s "-screen 0 ${size}x24" sh -c "
-  $WINE StripeTester.exe &
+  xfwm4 --compositor=off --sm-client-disable >/dev/null 2>&1 &
+  sleep 2
+  $WINE StripeTester.exe $arg &
   sleep $secs
   ffmpeg -loglevel error -y -f x11grab -video_size $size -i \$DISPLAY -frames:v 1 -update 1 $ROOT/shots/$name.png
   sleep 3
