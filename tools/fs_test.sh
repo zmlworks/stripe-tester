@@ -8,7 +8,7 @@ WINE=${WINE:-/home/box/tools/wine-11.22-amd64-wow64/bin/wine}
 export WINEPREFIX=${WINEPREFIX:-$HOME/.wine-st} WINEDEBUG=-all
 mkdir -p shots build/run
 cp build/StripeTester.exe build/run/
-printf '[Stripe]\nSpeed=1\n' > build/run/StripeTester.ini
+printf '[Stripe]\nSpeed=1\n%s\n' "${EXTRA:-}" > build/run/StripeTester.ini
 cd build/run
 timeout 150 xvfb-run -a -s "-screen 0 1280x800x24" sh -c "
   grab() { ffmpeg -loglevel error -y -f x11grab -video_size 1280x800 -i \$DISPLAY -frames:v 1 -update 1 $ROOT/shots/\$1.png; }
@@ -27,5 +27,5 @@ timeout 150 xvfb-run -a -s "-screen 0 1280x800x24" sh -c "
   xdotool click 3; sleep 1.5; grab fs-6-rclick
   ${WINE%wine}wineserver -k; true"
 cd ../..
-for n in fs-1-f11 fs-3-again; do python3 tools/purecheck.py $n 5 5; done
+for n in fs-1-f11 fs-3-again; do python3 tools/purecheck.py $n 5 5 ${BOX:-}; done
 for n in fs-0-windowed fs-2-esc fs-4-dblclick fs-5-s fs-6-rclick; do python3 tools/purecheck.py $n 5 5 && echo "  (unexpected: settings should be visible)" || true; done

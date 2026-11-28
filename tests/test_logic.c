@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static int fails, n;
 #define EQ(a, b) do { long long _a = (a), _b = (b); n++; if (_a != _b) { fails++; \
@@ -205,8 +206,100 @@ static void fade(void)
     }
 }
 
+static double frand(unsigned *s) { *s = *s * 1664525u + 1013904223u; return (*s >> 8) / 16777216.0; }
+
+static void rotate(void)
+{
+    static unsigned char tex[4][3000];
+    unsigned seed = 7;
+    int it, x, y, w = 160, h = 120;
+    for (it = 0; it < 400; it++) {
+        double t = frand(&seed) * 6.2831853 - 3.1415926, px = frand(&seed) * w, py = frand(&seed) * h;
+        double flow = (frand(&seed) - 0.5) * 3000, comp = (frand(&seed) - 0.5) * 500;
+        int wa = 1 + (int)(frand(&seed) * 20), wb = 1 + (int)(frand(&seed) * 20), P = wa + wb;
+        int aa = it % 2, edge = 1 + it % 10, prio = (it / 2) % 2;
+        double cx = cos(t), cy = -sin(t), k = st_rot_k(t, px, py, flow, comp), kk = fmod(k, P);
+        int col = fabs(cy) > fabs(cx), j, kpad = (col ? w : h) + 2 * P + 4, len = (col ? h : w) + 2 * kpad;
+        double cm = col ? cy : cx, co = col ? cx : cy;
+        if (kk < 0) kk += P;
+        EQ(len <= 3000, 1);
+        /* u = cx*x + cy*y - k, the field written two ways */
+        for (y = 0; y < h; y += 17) for (x = 0; x < w; x += 13)
+            EQ(fabs(st_rot_u(t, px, py, flow, comp, x, y) - (cx * x + cy * y - k)) < 1e-6, 1);
+        for (j = 0; j < 4; j++) st_rot_tex(tex[j], len, -kpad, cm, j, wa, wb, aa, edge, prio);
+        for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+            int m, jj, line = col ? x : y, pos = col ? y : x, idx, lvl;
+            double u = cx * x + cy * y - kk, up;
+            st_rot_line(cm, co, kk, line, &m, &jj);
+            EQ(jj >= 0 && jj < 4, 1);
+            idx = pos - m + kpad;
+            EQ(idx >= 0 && idx < len, 1);
+            lvl = tex[jj][idx];
+            /* the copy is the field sampled at most an eighth of a pixel of cmain away */
+            up = cm * ((pos - m) - jj / 4.0);
+            EQ(fabs(up - u) <= 0.125 * fabs(cm) + 1e-9, 1);
+            EQ(lvl, st_f(cm * ((pos - m) - jj / 4.0), wa, wb, aa, edge, prio));
+        }
+        /* moving the pivot with the compensation leaves the field where it was */
+        {
+            double px2 = px + 31.5, py2 = py - 12.25, c2 = comp + cx * 31.5 + cy * -12.25;
+            for (y = 0; y < h; y += 29) for (x = 0; x < w; x += 31)
+                EQ(fabs(st_rot_u(t, px2, py2, flow, c2, x, y) - st_rot_u(t, px, py, flow, comp, x, y)) < 1e-6, 1);
+        }
+    }
+    /* st_f: hard stripes sample the centre; the angle 0 case equals the integer rule */
+    for (x = -50; x < 50; x++) {
+        EQ(st_f(x + 0.5, 3, 4, 0, 10, 0), st_is_a(0, x, 0, 3, 4) ? 255 : 0);
+        EQ(st_f(x + 0.5, 5, 5, 1, 10, 1), st_gray(x, 5, 5, 10, 1));
+        EQ(st_f(x + 0.5, 3, 4, 1, 4, 0), st_gray(x, 3, 4, 4, 0));
+    }
+    /* a quarter-pixel line table: rounding of the start and floor division of negatives */
+    {
+        int m, j;
+        st_rot_line(1, 0, 3.0, 0, &m, &j); EQ(m, 3); EQ(j, 0);
+        st_rot_line(1, 0, 3.26, 0, &m, &j); EQ(m, 3); EQ(j, 1);
+        st_rot_line(1, 0, -0.3, 0, &m, &j); EQ(m, -1); EQ(j, 3);   /* -0.3 -> -0.25 */
+        st_rot_line(1, 0, -3.0, 0, &m, &j); EQ(m, -3); EQ(j, 0);
+        st_rot_line(-1, 0, 3.0, 0, &m, &j); EQ(m, -3); EQ(j, 0);
+        st_rot_line(1, -1, 2.0, 3, &m, &j); EQ(m, 5); EQ(j, 0);
+    }
+}
+
+static void slow(void)
+{
+    unsigned long long seeds[] = { 1, 2, 12345, 0xDEADBEEFCAFEULL };
+    int si, i, neg = 0, pos = 0;
+    for (si = 0; si < 4; si++) {
+        double prevf = 0, prevr = 0, pp[2] = { 0, 0 }, mx = 0;
+        for (i = 0; i < 20000; i++) {          /* 20 s... 10 minutes at 1/32 s */
+            double t = i / 32.0, f = st_flow_speed(t, seeds[si]), r = st_rot_speed(t, seeds[si]), pv[2];
+            st_pivot(t, 1920, 1080, seeds[si], pv);
+            EQ(fabs(f) <= 20 + 1e-9 && fabs(r) <= 5 + 1e-9, 1);
+            EQ(pv[0] >= 1920 * 0.08 - 1e-9 && pv[0] <= 1920 * 0.92 + 1e-9, 1);
+            EQ(pv[1] >= 1080 * 0.08 - 1e-9 && pv[1] <= 1080 * 0.92 + 1e-9, 1);
+            if (i) {                            /* smooth: no jumps from step to step */
+                EQ(fabs(f - prevf) < 0.6 && fabs(r - prevr) < 0.15, 1);
+                EQ(hypot(pv[0] - pp[0], pv[1] - pp[1]) < 12, 1);
+                if (hypot(pv[0] - pp[0], pv[1] - pp[1]) > mx) mx = hypot(pv[0] - pp[0], pv[1] - pp[1]);
+            }
+            prevf = f; prevr = r; pp[0] = pv[0]; pp[1] = pv[1];
+            if (f < 0) neg++; else pos++;
+        }
+        EQ(st_flow_speed(10.5, seeds[si]), st_flow_speed(10.5, seeds[si]));   /* deterministic */
+    }
+    EQ(neg > 20000 && pos > 20000, 1);          /* it reverses: both signs occur */
+    EQ(st_flow_speed(5, 1) != st_flow_speed(5, 2), 1);
+    {   /* the map is odd and reaches the ends of the range */
+        double big = 0;
+        for (i = 0; i < 20000; i++) { double f = fabs(st_flow_speed(i / 32.0, 3)); if (f > big) big = f; }
+        EQ(big > 10, 1);
+    }
+}
+
 int main(void)
 {
+    rotate();
+    slow();
     antialias();
     fade();
     tiles();
